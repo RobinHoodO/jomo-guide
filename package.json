@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 5174",
-    "build": "tsc -b && vite build",
-    "preview": "vite preview --host 0.0.0.0 --port 5174",
+    "dev": "node scripts/with-local-env.mjs --local-env-file .env.local -- npm run dev:raw --",
+    "build": "node scripts/with-local-env.mjs --local-env-file .env.local -- npm run build:raw --",
+    "preview": "node scripts/with-local-env.mjs --local-env-file .env.local -- npm run preview:raw --",
     "build:events": "node scripts/build-events.mjs",
     "build:destinations": "node scripts/build-destinations.mjs",
     "check:geo": "node --experimental-strip-types scripts/check-geo.mjs",
@@ -14,11 +14,16 @@
     "check:quant": "node --experimental-strip-types scripts/check-quant.mjs",
     "check:past": "node --experimental-strip-types scripts/check-past.mjs",
     "check:worker": "tsc -p tsconfig.worker.json --noEmit",
-    "test": "vitest run",
     "reconcile": "node scripts/reconcile-events.mjs",
     "lint": "eslint .",
     "cf:dev": "wrangler dev",
-    "cf:deploy": "npm run build && wrangler deploy"
+    "cf:deploy": "npm run build && wrangler deploy",
+    "test": "node scripts/with-local-env.mjs --local-env-file .env.local -- npm run test:raw --",
+    "dev:raw": "vite --host 0.0.0.0 --port 5174",
+    "build:raw": "tsc -b && vite build",
+    "preview:raw": "vite preview --host 0.0.0.0 --port 5174",
+    "test:raw": "vitest run",
+    "test:local-env": "node --test scripts/test-local-env.mjs"
   },
   "dependencies": {
     "@fontsource/baloo-2": "^5.2.7",

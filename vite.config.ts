@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite';
+import type { ResolvedConfig } from 'vite';
 import { readFileSync } from 'node:fs';
 import react from '@vitejs/plugin-react';
 import { sentryVitePlugin } from '@sentry/vite-plugin';
@@ -15,6 +16,25 @@ const config = defineConfig({
     __ON_VERCEL__: JSON.stringify(!!process.env.VERCEL)
   },
   plugins: [
+    {
+      name: 'reject-unresolved-public-env',
+      configResolved(config: ResolvedConfig) {
+        const unresolved = Object.entries(config.env)
+          .filter(([name, value]) => {
+            if (!name.startsWith('VITE_') || typeof value !== 'string') return false;
+            let normalized = value.trim();
+            if ((normalized.startsWith('"') && normalized.endsWith('"')) ||
+                (normalized.startsWith("'") && normalized.endsWith("'"))) {
+              normalized = normalized.slice(1, -1).trim();
+            }
+            return normalized.startsWith('op://');
+          })
+          .map(([name]) => name);
+        if (unresolved.length) {
+          throw new Error(`Unresolved public environment references: ${unresolved.join(', ')}. Use the local npm launcher with oprun or resolved platform variables.`);
+        }
+      },
+    },
     react(),
     tailwindcss(),
     VitePWA({
