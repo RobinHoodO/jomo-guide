@@ -1,4 +1,5 @@
 // @vitest-environment node
+/* eslint-disable @typescript-eslint/no-explicit-any -- response bodies differ per route */
 // Runs against a real local D1. Each former row level security policy has a test that a forbidden read or write is refused.
 
 import { readFileSync } from 'node:fs';
