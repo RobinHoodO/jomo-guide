@@ -1,0 +1,6 @@
+// Only for worker tests: a local, in-memory D1. The real config needs a built dist/ folder.
+{
+  "name": "jomo-guide-test",
+  "compatibility_date": "2026-10-01",
+  "d1_databases": [{ "binding": "DB", "database_name": "test", "database_id": "test" }]
+}

@@ -1,7 +1,7 @@
 import { createAnonymousSession, bearer, verifySession, requireSession } from './session';
 import { handleQuery } from './query';
 import { handleRpc } from './rpc';
-import { error, json, postgresError, requestJson, type Env } from './types';
+import { error, json, databaseError, requestJson, type Env } from './types';
 
 export async function fetch(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
@@ -17,7 +17,7 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
       }
       return json(await createAnonymousSession(env));
     } catch (cause) {
-      return postgresError(cause);
+      return databaseError(cause);
     }
   }
   const session = await requireSession(request, env);
@@ -27,7 +27,7 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
       const result = await handleQuery(env, session.sub, await requestJson(request));
       return 'error' in result && result.error ? error(result.error.message, result.status, result.error.code) : json(result);
     } catch (cause) {
-      return cause instanceof Error && /^(Invalid|Unknown)/.test(cause.message) ? error(cause.message) : postgresError(cause);
+      return cause instanceof Error && /^(Invalid|Unknown)/.test(cause.message) ? error(cause.message) : databaseError(cause);
     }
   }
   const rpc = url.pathname.match(/^\/api\/rpc\/([^/]+)$/);
@@ -35,7 +35,7 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
     try {
       return json(await handleRpc(env, session.sub, decodeURIComponent(rpc[1]), await requestJson(request)));
     } catch (cause) {
-      return cause instanceof Error && /^(Invalid|Unknown)/.test(cause.message) ? error(cause.message) : postgresError(cause);
+      return cause instanceof Error && /^(Invalid|Unknown)/.test(cause.message) ? error(cause.message) : databaseError(cause);
     }
   }
   return error('Not found', 404);

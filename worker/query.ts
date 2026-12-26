@@ -1,5 +1,6 @@
-import { runAs, type Statement } from './db';
-import type { Env } from './types';
+import { NOW, all, decode, encode, statement, type Bind, type Row } from './db';
+import { policies, type Column } from './policy';
+import { DbError, type Env } from './types';
 
 type Operation = 'select' | 'insert' | 'update' | 'upsert' | 'delete';
 type Query = {
@@ -78,79 +79,115 @@ function selectedColumns(table: string, select: string | undefined) {
   return remaining.split(',').map((part) => part.trim()).filter(Boolean);
 }
 
-function jsonObject(table: string, alias: string, select: string | undefined) {
-  const fields = selectedColumns(table, select);
-  return fields.length
-    ? `jsonb_build_object(${fields.flatMap((field) => [`'${field}'`, `${alias}.${quote(field)}`]).join(', ')})`
-    : `'{}'::jsonb`;
+const pick = (row: Row, fields: readonly string[]) => Object.fromEntries(fields.map((field) => [field, row[field]]));
+const inList = (column: string, values: unknown[], bind: Bind) => `${column} in (select value from json_each(${bind(JSON.stringify(values))}))`;
+
+async function namesById(env: Env, ids: unknown[]) {
+  const rows = await all(env, (bind) => `select id, display_name from profiles where ${inList('id', ids, bind)}`);
+  return new Map(rows.map((row) => [row.id, { display_name: row.display_name }]));
 }
 
-function rowJson(table: string, alias: string, select: string | undefined) {
-  let result = jsonObject(table, alias, select);
-  if (table === 'missions' && select?.includes('creator:profiles!missions_creator_id_fkey')) {
-    result += ` || jsonb_build_object('creator', (select jsonb_build_object('display_name', p.display_name) from public.profiles p where p.id = ${alias}.creator_id))`;
+/** Projects the selected columns and adds the PostgREST-shaped embeds. */
+async function shape(env: Env, uid: string, table: string, select: string, rows: Row[]) {
+  const result = rows.map((row) => pick(decode(row), selectedColumns(table, select)));
+  if (!rows.length) return result;
+  if (table === 'missions' && select.includes('creator:profiles!missions_creator_id_fkey')) {
+    const names = await namesById(env, rows.map((row) => row.creator_id));
+    rows.forEach((row, index) => { result[index].creator = names.get(row.creator_id) ?? null; });
   }
-  if (table === 'missions' && select?.includes('mission_claims(')) {
-    const claim = `${jsonObject('mission_claims', 'mc', 'id,mission_id,claimer_id,state,claimed_at,done_at,released_at,submission_note,submitted_at')} || jsonb_build_object('claimer', (select jsonb_build_object('display_name', cp.display_name) from public.profiles cp where cp.id = mc.claimer_id))`;
-    result += ` || jsonb_build_object('mission_claims', coalesce((select jsonb_agg(${claim}) from public.mission_claims mc where mc.mission_id = ${alias}.id), '[]'::jsonb))`;
+  if (table === 'missions' && select.includes('mission_claims(')) {
+    const claims = await all(env, (bind) => `select * from mission_claims where ${inList('mission_id', rows.map((row) => row.id), bind)}`);
+    const names = await namesById(env, claims.map((claim) => claim.claimer_id));
+    rows.forEach((row, index) => {
+      result[index].mission_claims = claims.filter((claim) => claim.mission_id === row.id)
+        .map((claim) => ({ ...pick(claim, columns.mission_claims), claimer: names.get(claim.claimer_id) ?? null }));
+    });
   }
-  if (table === 'mission_claims' && select?.includes('claimer:profiles!mission_claims_claimer_id_fkey')) {
-    const claimer = `jsonb_build_object('claimer', (select jsonb_build_object('display_name', p.display_name) from public.profiles p where p.id = ${alias}.claimer_id))`;
-    const mission = select.includes('mission:missions!mission_claims_mission_id_fkey')
-      ? ` || jsonb_build_object('mission', (select jsonb_build_object('title', m.title, 'submission_prompt', m.submission_prompt) from public.missions m where m.id = ${alias}.mission_id))`
-      : '';
-    result += ` || ${claimer}${mission}`;
+  if (table === 'mission_claims' && select.includes('claimer:profiles!mission_claims_claimer_id_fkey')) {
+    const names = await namesById(env, rows.map((row) => row.claimer_id));
+    rows.forEach((row, index) => { result[index].claimer = names.get(row.claimer_id) ?? null; });
+  }
+  if (table === 'mission_claims' && select.includes('mission:missions!mission_claims_mission_id_fkey')) {
+    const missions = await all(env, (bind) => `select t.id, t.title, t.submission_prompt from missions t
+      where ${inList('t.id', rows.map((row) => row.mission_id), bind)} and ${policies.missions.read('t', uid, bind)}`);
+    const byId = new Map(missions.map((mission) => [mission.id, { title: mission.title, submission_prompt: mission.submission_prompt }]));
+    rows.forEach((row, index) => { result[index].mission = byId.get(row.mission_id) ?? null; });
   }
   return result;
 }
 
-function where(query: Query, params: unknown[]) {
-  if (!query.filters.length) return '';
-  return ` where ${query.filters.map((filter) => { params.push(filter.val); return `t.${quote(filter.col)} is not distinct from $${params.length}`; }).join(' and ')}`;
-}
+const forbidden = () => new DbError('new row violates access policy', '42501');
 
-function returning(table: string, select: string | undefined, mutation: string) {
-  return select ? `with changed as (${mutation} returning *) select coalesce(jsonb_agg(${rowJson(table, 't', select)}), '[]'::jsonb) as data from changed t` : mutation;
-}
+async function run(env: Env, uid: string, query: Query): Promise<Row[]> {
+  const { table, op } = query;
+  const policy = policies[table];
+  const stored: Column = (name) => `t.${quote(name)}`;
+  const filtered = (bind: Bind) => query.filters.map((filter) => ` and t.${quote(filter.col)} is ${bind(encode(filter.col, filter.val))}`).join('');
+  /** Existing rows this update or delete may touch. */
+  const target = (bind: Bind) => `${policy.read('t', uid, bind)} and ${policy.write!(stored, uid, bind)}${filtered(bind)}`;
 
-function statementFor(query: Query): Statement {
-  checkSelect(query);
-  const params: unknown[] = [];
-  const table = `public.${quote(query.table)}`;
-  const clause = where(query, params);
-  if (query.op === 'select') {
-    const order = query.order ? ` order by t.${quote(query.order.col)} ${query.order.ascending === false ? 'desc' : 'asc'}` : '';
-    const limit = query.limit ? ` limit ${query.limit}` : '';
-    // Order and limit must run before aggregation; Postgres rejects ORDER BY next to an aggregate.
-    return { text: `select coalesce(jsonb_agg(${rowJson(query.table, 't', query.select)}${order}), '[]'::jsonb) as data from (select * from ${table} t${clause}${order}${limit}) t`, params };
+  if (op === 'select') {
+    return all(env, (bind) => {
+      const order = query.order ? ` order by t.${quote(query.order.col)} ${query.order.ascending === false ? 'desc nulls first' : 'asc nulls last'}` : '';
+      return `select * from ${quote(table)} t where ${policy.read('t', uid, bind)}${filtered(bind)}${order}${query.limit ? ` limit ${query.limit}` : ''}`;
+    });
   }
-  if (query.op !== 'delete' && (!query.values || Object.keys(query.values).length === 0)) bad('Invalid values');
-  if ((query.op === 'insert' || query.op === 'upsert') && query.filters.length) bad('Filters are not supported for inserts');
-  if (query.op === 'delete') return { text: returning(query.table, query.select, `delete from ${table} t${clause}`), params };
-  const keys = Object.keys(query.values ?? {});
-  const values = keys.map((key) => query.values?.[key]);
-  if (query.op === 'insert' || query.op === 'upsert') {
-    const placeholders = values.map((value) => { params.push(value); return `$${params.length}`; });
-    let mutation = `insert into ${table} (${keys.map(quote).join(', ')}) values (${placeholders.join(', ')})`;
-    if (query.op === 'upsert') {
-      if (!query.onConflict) bad('onConflict is required for upsert');
-      const conflict = query.onConflict.split(',').map((column) => quote(column.trim())).join(', ');
-      const updateKeys = keys.filter((key) => !query.onConflict?.split(',').map((column) => column.trim()).includes(key));
-      mutation += updateKeys.length ? ` on conflict (${conflict}) do update set ${updateKeys.map((key) => `${quote(key)} = excluded.${quote(key)}`).join(', ')}` : ` on conflict (${conflict}) do nothing`;
+  if (op !== 'delete' && (!query.values || Object.keys(query.values).length === 0)) bad('Invalid values');
+  if ((op === 'insert' || op === 'upsert') && query.filters.length) bad('Filters are not supported for inserts');
+  if (op === 'delete') {
+    if (!policy.delete) return [];
+    return all(env, (bind) => `delete from ${quote(table)} as t where ${target(bind)} returning *`);
+  }
+
+  const values: Row = Object.fromEntries(Object.entries(query.values!).map(([key, value]) => [key, encode(key, value)]));
+  // Former trigger missions_touch.
+  const touch = table === 'missions' ? [`"updated_at" = ${NOW}`] : [];
+
+  if (op === 'update') {
+    if (!policy.write) return [];
+    const keys = Object.keys(values).filter((key) => !(table === 'missions' && key === 'updated_at'));
+    // A row the caller may change must not become a row they may not write.
+    const escapes = (bind: Bind) => `select 1 as hit from ${quote(table)} t where ${target(bind)}
+      and not coalesce(${policy.write!((name) => (name in values ? bind(values[name]) : stored(name)), uid, bind)}, 0)`;
+    const [probe, changed] = await env.DB.batch<Row>([
+      statement(env, (bind) => `${escapes(bind)} limit 1`),
+      statement(env, (bind) => {
+        const set = [...keys.map((key) => `${quote(key)} = ${bind(values[key])}`), ...touch].join(', ');
+        return `update ${quote(table)} as t set ${set} where ${target(bind)} and not exists (${escapes(bind)}) returning *`;
+      })
+    ]);
+    if (probe.results.length) throw forbidden();
+    return changed.results;
+  }
+
+  if (!policy.insert || !policy.write) throw forbidden();
+  if (table === 'missions' && !('id' in values)) values.id = crypto.randomUUID();
+  const keys = Object.keys(values);
+  const conflict = op === 'upsert' ? (query.onConflict ?? bad('onConflict is required for upsert')).split(',').map((column) => column.trim()) : [];
+  const updateKeys = keys.filter((key) => !conflict.includes(key) && !(key === 'id' && !(key in query.values!)));
+  const allowed = (bind: Bind) => policy.write!((name) => bind(values[name] ?? null), uid, bind);
+  const rows = await all(env, (bind) => {
+    let sql = `insert into ${quote(table)} as t (${keys.map(quote).join(', ')}) select ${keys.map((key) => bind(values[key])).join(', ')} where ${allowed(bind)}`;
+    if (op === 'upsert') {
+      const set = updateKeys.filter((key) => !(table === 'missions' && key === 'updated_at')).map((key) => `${quote(key)} = excluded.${quote(key)}`);
+      sql += ` on conflict (${conflict.map(quote).join(', ')}) do `;
+      sql += set.length ? `update set ${[...set, ...touch].join(', ')} where ${policy.write!(stored, uid, bind)}` : 'nothing';
     }
-    return { text: returning(query.table, query.select, mutation), params };
-  }
-  const assignments = keys.map((key, index) => { params.push(values[index]); return `${quote(key)} = $${params.length}`; }).join(', ');
-  return { text: returning(query.table, query.select, `update ${table} t set ${assignments}${clause}`), params };
+    return `${sql} returning *`;
+  });
+  // No row back means refused, except when "do nothing" skipped an existing row.
+  if (!rows.length && (op === 'insert' || updateKeys.length || !(await all(env, (bind) => `select 1 as ok where ${allowed(bind)}`)).length)) throw forbidden();
+  return rows;
 }
 
 export async function handleQuery(env: Env, uid: string, body: unknown) {
   const query = queryFrom(body);
-  const rows = await runAs(env, uid, statementFor(query));
+  checkSelect(query);
+  const rows = await run(env, uid, query);
   if (!query.select) return { data: null };
-  const data = rows[0]?.data ?? [];
-  if (query.single === 'single' && (!Array.isArray(data) || data.length !== 1)) return { error: { message: 'JSON object requested, multiple (or no) rows returned', code: 'PGRST116' }, status: 406 };
-  if (query.single === 'maybeSingle' && Array.isArray(data) && data.length > 1) return { error: { message: 'JSON object requested, multiple (or no) rows returned', code: 'PGRST116' }, status: 406 };
-  if (query.single === 'maybeSingle') return { data: Array.isArray(data) ? (data[0] ?? null) : null };
+  const data = await shape(env, uid, query.table, query.select, rows);
+  const several = { error: { message: 'JSON object requested, multiple (or no) rows returned', code: 'PGRST116' }, status: 406 };
+  if (query.single === 'single' && data.length !== 1) return several;
+  if (query.single === 'maybeSingle') return data.length > 1 ? several : { data: data[0] ?? null };
   return { data: query.single === 'single' ? data[0] : data };
 }

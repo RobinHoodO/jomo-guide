@@ -2,6 +2,9 @@
   "name": "jomo-guide",
   "main": "worker/index.ts",
   "compatibility_date": "2026-10-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "jomo-guide", "database_id": "bea14d83-f1e8-4359-b9be-67fd1c09fe3c", "migrations_dir": "migrations" }
+  ],
   "ratelimits": [
     { "name": "SESSION_LIMITER", "namespace_id": "2001", "simple": { "limit": 60, "period": 60 } }
   ],
