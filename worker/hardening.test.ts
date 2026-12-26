@@ -2,8 +2,14 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const runAs = vi.fn();
-vi.mock('./db', () => ({ runAs: (...args: unknown[]) => runAs(...args) }));
+// A D1 stub: every statement gives no rows, or `fail` makes it throw.
+const prepare = vi.fn();
+const batch = vi.fn();
+function stubDatabase(fail?: unknown) {
+  const run = () => (fail ? Promise.reject(fail) : Promise.resolve({ results: [] }));
+  prepare.mockImplementation(() => ({ bind: () => ({ all: run }) }));
+  batch.mockImplementation(() => (fail ? Promise.reject(fail) : Promise.resolve([{ results: [] }, { results: [{ value: 1 }] }])));
+}
 
 import { fetch as workerFetch } from './index';
 import { handleQuery } from './query';
@@ -12,7 +18,7 @@ import type { Env } from './types';
 
 function makeEnv(limiter?: RateLimit): Env {
   return {
-    DATABASE_URL: 'postgres://unused',
+    DB: { prepare, batch } as unknown as D1Database,
     SESSION_SECRET: 'test',
     ASSETS: { fetch: () => Promise.resolve(new Response('asset')) } as unknown as Fetcher,
     SESSION_LIMITER: limiter
@@ -24,7 +30,9 @@ function createSession(env: Env, headers: Record<string, string> = {}) {
 }
 
 beforeEach(() => {
-  runAs.mockReset();
+  prepare.mockReset();
+  batch.mockReset();
+  stubDatabase();
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 
@@ -34,15 +42,14 @@ describe('anonymous session rate limit', () => {
     const response = await createSession(makeEnv({ limit }), { 'cf-connecting-ip': '203.0.113.7' });
     expect(response.status).toBe(429);
     expect(limit).toHaveBeenCalledWith({ key: '203.0.113.7' });
-    expect(runAs).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   it('creates a session when under the limit', async () => {
-    runAs.mockResolvedValue([]);
     const limit = vi.fn().mockResolvedValue({ success: true });
     const response = await createSession(makeEnv({ limit }), { 'cf-connecting-ip': '203.0.113.7' });
     expect(response.status).toBe(200);
-    expect(runAs).toHaveBeenCalledTimes(1);
+    expect(batch).toHaveBeenCalledTimes(1);
   });
 
   it('does not rate limit re-issuing an existing valid session', async () => {
@@ -51,13 +58,13 @@ describe('anonymous session rate limit', () => {
     const token = await signSession(env, { sub: crypto.randomUUID(), iat: now, exp: now + 3600 });
     const response = await createSession(env, { authorization: `Bearer ${token}`, 'cf-connecting-ip': '203.0.113.7' });
     expect(response.status).toBe(200);
-    expect(runAs).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
   });
 });
 
-describe('postgres error handling', () => {
+describe('database error handling', () => {
   async function failWith(cause: unknown) {
-    runAs.mockRejectedValue(cause);
+    stubDatabase(cause);
     const env = makeEnv();
     const now = Math.floor(Date.now() / 1000);
     const token = await signSession(env, { sub: crypto.randomUUID(), iat: now, exp: now + 3600 });
@@ -79,6 +86,12 @@ describe('postgres error handling', () => {
   it('hides messages of errors without a code (driver or network failures)', async () => {
     const { body } = await failWith(new Error('fetch failed: ECONNRESET db.internal'));
     expect(body.error.message).toBe('Database request failed');
+  });
+
+  it('turns a D1 constraint message into the old code without column names', async () => {
+    const { response, body } = await failWith(new Error('D1_ERROR: UNIQUE constraint failed: mission_claims.claimer_id: SQLITE_CONSTRAINT'));
+    expect(response.status).toBe(400);
+    expect(body.error).toEqual({ message: 'duplicate key value violates unique constraint', code: '23505' });
   });
 
   it.each(['P0001', '23505', '23503'])('keeps application error %s message', async (code) => {
@@ -103,7 +116,6 @@ describe('postgres error handling', () => {
 
 describe('single without select', () => {
   it('does not return PGRST116 for an update with single but no select', async () => {
-    runAs.mockResolvedValue([]);
     const result = await handleQuery(makeEnv(), crypto.randomUUID(), {
       table: 'missions', op: 'update', filters: [{ col: 'id', val: crypto.randomUUID() }], values: { title: 'x' }, single: 'single'
     });
@@ -111,7 +123,6 @@ describe('single without select', () => {
   });
 
   it('does not return PGRST116 for a delete with single but no select', async () => {
-    runAs.mockResolvedValue([]);
     const result = await handleQuery(makeEnv(), crypto.randomUUID(), {
       table: 'missions', op: 'delete', filters: [{ col: 'id', val: crypto.randomUUID() }], single: 'single'
     });
@@ -119,7 +130,7 @@ describe('single without select', () => {
   });
 
   it('still enforces exactly one row when select is present', async () => {
-    runAs.mockResolvedValue([{ data: [] }]);
+    batch.mockResolvedValue([{ results: [] }, { results: [] }]);
     const result = await handleQuery(makeEnv(), crypto.randomUUID(), {
       table: 'missions', op: 'update', select: 'id', filters: [{ col: 'id', val: crypto.randomUUID() }], values: { title: 'x' }, single: 'single'
     });

@@ -22,10 +22,10 @@
   },
   "dependencies": {
     "@fontsource/baloo-2": "^5.2.7",
-    "@neondatabase/serverless": "^1.2.0",
     "@sentry/react": "^10.64.0",
     "@tailwindcss/vite": "^4.3.2",
     "@vitejs/plugin-react": "^5.0.0",
+    "bcryptjs": "^3.0.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.1.11",
